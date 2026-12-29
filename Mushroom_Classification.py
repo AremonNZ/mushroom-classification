@@ -8,11 +8,10 @@
 
 # ## 1. Imports & Data Loading
 #
-# NOTE ON DATA SOURCE: the dataset's own documentation states it ships in two
-# row orders — a version generated "ordered by species" and a "randomly
-# shuffled" version. Fetching it via `ucimlrepo` returns the species-ordered
-# version. That matters a lot for cross-validation (see Section 6), so this
-# version explicitly loads the shuffled release of the same data.
+# NOTE ON DATA SOURCE: the data simulates 353 mushrooms for each of 173 species.
+# It ships in two row orders with identical rows: "ordered by species" and
+# "randomly shuffled". This script loads the ordered file, because row order is
+# the only way to recover which species each row came from (see Section 6).
 
 import pandas as pd
 import numpy as np
@@ -22,14 +21,23 @@ import warnings
 warnings.filterwarnings('ignore')
 
 from sklearn.preprocessing import LabelEncoder, StandardScaler
-from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
+from sklearn.model_selection import (train_test_split, StratifiedKFold,
+                                     StratifiedGroupKFold, cross_val_score)
+from sklearn.pipeline import make_pipeline
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.tree import DecisionTreeClassifier, plot_tree
 from sklearn.metrics import (accuracy_score, confusion_matrix,
                              classification_report,
                              precision_score, recall_score, f1_score)
 
-df = pd.read_csv('secondary_data_shuffled.csv', sep=';')
+df = pd.read_csv('secondary_data_generated.csv', sep=';')
+
+# Rows come in 173 consecutive blocks of 353, one block per species.
+ROWS_PER_SPECIES = 353
+species = np.arange(len(df)) // ROWS_PER_SPECIES
+assert species.max() + 1 == 173
+assert (df.groupby(species)['class'].nunique() == 1).all(), 'file is not in species order'
+
 y = df[['class']]
 X = df.drop(columns=['class'])
 print("Shape:", df.shape)
@@ -121,7 +129,7 @@ for k in k_range:
 plt.figure(figsize=(8, 4))
 plt.plot(k_range, accuracies, marker='o', color='steelblue')
 plt.xlabel('k (Number of Neighbours)'); plt.ylabel('Accuracy')
-plt.title('KNN Accuracy vs. k Value'); plt.grid(True)
+plt.title('KNN Accuracy vs. k (random split)'); plt.grid(True)
 plt.tight_layout(); plt.savefig('chart_knn_k.png'); plt.close()
 
 best_k = k_range[np.argmax(accuracies)]
@@ -136,50 +144,68 @@ y_pred_dt_default = dt_default.predict(X_test_scaled)
 print("Default Decision Tree — Test Accuracy:", f"{accuracy_score(y_test, y_pred_dt_default)*100:.2f}%")
 print(classification_report(y_test, y_pred_dt_default, target_names=['Edible', 'Poisonous']))
 
-dt_tuned = DecisionTreeClassifier(max_depth=5, min_samples_split=10, random_state=42)
-dt_tuned.fit(X_train_scaled, y_train)
-y_pred_dt_tuned = dt_tuned.predict(X_test_scaled)
-print("Tuned Decision Tree (max_depth=5) — Test Accuracy:", f"{accuracy_score(y_test, y_pred_dt_tuned)*100:.2f}%")
-print(classification_report(y_test, y_pred_dt_tuned, target_names=['Edible', 'Poisonous']))
+dt_pruned = DecisionTreeClassifier(max_depth=5, min_samples_split=10, random_state=42)
+dt_pruned.fit(X_train_scaled, y_train)
+y_pred_dt_pruned = dt_pruned.predict(X_test_scaled)
+print("Pruned Decision Tree (max_depth=5) — Test Accuracy:", f"{accuracy_score(y_test, y_pred_dt_pruned)*100:.2f}%")
+print(classification_report(y_test, y_pred_dt_pruned, target_names=['Edible', 'Poisonous']))
 
 fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 for ax, preds, title, cmap in zip(
-        axes, [y_pred_dt_default, y_pred_dt_tuned],
-        ['Default Decision Tree', 'Tuned Decision Tree (max_depth=5)'], ['Blues', 'Greens']):
+        axes, [y_pred_dt_default, y_pred_dt_pruned],
+        ['Default Decision Tree', 'Pruned Decision Tree (max_depth=5)'], ['Blues', 'Greens']):
     sns.heatmap(confusion_matrix(y_test, preds), annot=True, fmt='d', cmap=cmap, ax=ax,
                 xticklabels=['Edible', 'Poisonous'], yticklabels=['Edible', 'Poisonous'])
     ax.set_title(title); ax.set_xlabel('Predicted'); ax.set_ylabel('Actual')
 plt.tight_layout(); plt.savefig('chart_dt_confusion.png'); plt.close()
 
-importances = pd.Series(dt_tuned.feature_importances_, index=X.columns).sort_values(ascending=False)
+importances = pd.Series(dt_pruned.feature_importances_, index=X.columns).sort_values(ascending=False)
 plt.figure(figsize=(10, 5))
 importances.plot(kind='bar', color='coral')
-plt.title('Feature Importances — Tuned Decision Tree')
+plt.title('Feature Importances — Pruned Decision Tree')
 plt.ylabel('Importance Score'); plt.xticks(rotation=45, ha='right')
 plt.tight_layout(); plt.savefig('chart_feature_importance.png'); plt.close()
 print("\nTop 5 most important features:")
 print(importances.head())
 
 
-# ## 6. Cross-Validation
+# ## 6. Cross-Validation: known species vs unseen species
 #
-# IMPORTANT: this dataset's own documentation notes it is generated in two
-# row orders — "ordered by species" and "randomly shuffled." An earlier
-# version of this notebook ran CV on the species-ordered data with
-# `shuffle=False`, which put entire 353-row species blocks into test-only
-# folds the model had never seen anything similar to in training — collapsing
-# CV accuracy to ~52% (near chance) despite ~99.9% single-split accuracy.
-# Using the shuffled release AND an explicit shuffled splitter fixes this.
+# Two different questions need two different splits:
+#   random folds     - can the model classify more mushrooms of species it has seen?
+#   grouped by species - can it classify a species it has never seen?
+# Random folds put near-identical simulated mushrooms of the same species in both
+# train and test, so they cannot answer the second question.
+# Pipelines refit the scaler inside every fold.
 
-X_all_scaled = scaler.fit_transform(X_encoded)
-cv_splitter = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+models = {
+    'KNN (k=5)': make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=5)),
+    'Decision Tree (default)': DecisionTreeClassifier(random_state=42),
+    'Decision Tree (pruned)': DecisionTreeClassifier(max_depth=5, min_samples_split=10, random_state=42),
+}
+baseline = max(y_encoded.mean(), 1 - y_encoded.mean())
+print(f"Majority-class baseline: {baseline*100:.1f}%")
 
-knn_cv = cross_val_score(KNeighborsClassifier(n_neighbors=5), X_all_scaled, y_encoded, cv=cv_splitter)
-dt_cv  = cross_val_score(DecisionTreeClassifier(max_depth=5, min_samples_split=10, random_state=42),
-                          X_all_scaled, y_encoded, cv=cv_splitter)
+rows = []
+for name, model in models.items():
+    random_cv = cross_val_score(model, X_encoded, y_encoded,
+                                cv=StratifiedKFold(n_splits=5, shuffle=True, random_state=42))
+    # Only 173 species, so grouped scores vary by split: repeat with 3 seeds.
+    grouped_cv = np.concatenate([
+        cross_val_score(model, X_encoded, y_encoded, groups=species,
+                        cv=StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=seed))
+        for seed in range(3)])
+    rows.append({'Model': name, 'Known species': random_cv.mean() * 100,
+                 'Unseen species': grouped_cv.mean() * 100, 'Unseen std': grouped_cv.std() * 100})
+validation = pd.DataFrame(rows).set_index('Model')
+print(validation.round(2))
 
-print(f"KNN (k=5)              — CV Accuracy: {knn_cv.mean()*100:.2f}% ± {knn_cv.std()*100:.2f}%")
-print(f"Decision Tree (tuned)  — CV Accuracy: {dt_cv.mean()*100:.2f}%  ± {dt_cv.std()*100:.2f}%")
+ax = validation[['Known species', 'Unseen species']].plot(kind='bar', figsize=(9, 5), color=['steelblue', 'coral'])
+ax.axhline(baseline * 100, color='black', linestyle='--', linewidth=1, label='Majority-class baseline')
+plt.title('Accuracy collapses on species the model has never seen')
+plt.ylabel('Cross-validated accuracy (%)'); plt.xlabel(''); plt.xticks(rotation=0); plt.ylim(0, 115)
+plt.legend(loc='upper center', ncol=3)
+plt.tight_layout(); plt.savefig('chart_species_validation.png'); plt.close()
 
 
 # ## 7. Model Comparison
@@ -195,11 +221,11 @@ comparison = pd.DataFrame([
      'Precision': precision_score(y_test, y_pred_dt_default),
      'Recall':    recall_score(y_test, y_pred_dt_default),
      'F1-Score':  f1_score(y_test, y_pred_dt_default)},
-    {'Model': 'Decision Tree (tuned)',
-     'Accuracy':  accuracy_score(y_test, y_pred_dt_tuned),
-     'Precision': precision_score(y_test, y_pred_dt_tuned),
-     'Recall':    recall_score(y_test, y_pred_dt_tuned),
-     'F1-Score':  f1_score(y_test, y_pred_dt_tuned)},
+    {'Model': 'Decision Tree (pruned)',
+     'Accuracy':  accuracy_score(y_test, y_pred_dt_pruned),
+     'Precision': precision_score(y_test, y_pred_dt_pruned),
+     'Recall':    recall_score(y_test, y_pred_dt_pruned),
+     'F1-Score':  f1_score(y_test, y_pred_dt_pruned)},
 ]).set_index('Model')
 print(comparison.round(4))
 
@@ -211,17 +237,9 @@ plt.tight_layout(); plt.savefig('chart_model_comparison.png'); plt.close()
 
 # ## 8. Conclusion
 #
-# - KNN (k=5) and the default Decision Tree both achieve very high, and now
-#   CV-consistent, accuracy on this dataset — the earlier apparent instability
-#   was a data-ordering bug, not a real generalisation problem.
-# - **Root-cause investigation:** the dataset ships in two row orders
-#   ("ordered by species" vs "randomly shuffled"). The originally-used data
-#   source returned the species-ordered version; running unshuffled
-#   cross-validation on it grouped whole species into single folds, causing
-#   an artificial collapse to ~52% CV accuracy despite ~99.9% single-split
-#   accuracy. Switching to the shuffled release and an explicitly shuffled
-#   `StratifiedKFold` resolved the discrepancy.
-# - Data leakage was avoided by fitting the scaler only on training data
-#   before transforming the test set.
-# - The tuned (max_depth=5) Decision Tree trades some accuracy for
-#   interpretability compared to the default unpruned tree and KNN.
+# - With random folds the models look near-perfect. With whole species held out,
+#   they are no better than guessing the majority class.
+# - The models recognise species they were trained on. They have not learned a
+#   general rule for edibility, so this must not be used to decide what to eat.
+# - An earlier version treated the low score as a row-ordering bug and shuffled
+#   it away. The low score was the more honest answer for new species.

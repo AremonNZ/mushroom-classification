@@ -12,10 +12,8 @@ Neighbours (KNN) and Decision Tree — are implemented, evaluated, and compared.
 - **Size:** 61,069 samples × 20 features
 - **Target:** Binary classification — `e` (edible) or `p` (poisonous)
 
-**Note on data ordering:** this dataset ships in two row orders — one generated
-"ordered by species" and one "randomly shuffled." This project uses the shuffled
-release (`secondary_data_shuffled.csv`) — see **Section: Debugging Note** below for why
-that choice matters.
+The data is simulated: 353 mushrooms for each of 173 species. That structure decides
+what a test score means, as shown below.
 
 ---
 
@@ -30,34 +28,38 @@ that choice matters.
 4. **Model 2 — Decision Tree** — trained both a default (unpruned) tree and a pruned
    version (`max_depth=5`, `min_samples_split=10`), compared, and visualised feature
    importances
-5. **Cross-Validation** — 5-fold `StratifiedKFold` with `shuffle=True`, used to confirm
-   the single train/test split result generalises
+5. **Validation** — random 5-fold cross-validation vs folds that hold out whole species
+   (`StratifiedGroupKFold`, repeated with 3 seeds), with scaling inside a `Pipeline`
 
 ---
 
-## 🐛 Debugging Note — a real inconsistency I found and fixed
+## 🔎 The main finding: 99.9% accuracy that doesn't hold up
 
-An earlier version of this notebook fetched the dataset via the `ucimlrepo` package,
-which returns the **species-ordered** release of this data (61,069 rows made up of
-173 species in contiguous 353-row blocks). Running 5-fold cross-validation on that
-ordering with `shuffle=False` (the default) put entire species blocks into single
-folds — meaning each fold's test set could contain species the model had never seen
-anything similar to during training on that fold. The result: single train/test split
-accuracy of ~99.9%, but cross-validation accuracy of only ~52% (essentially chance) —
-a huge, unexplained gap.
+| Model | Known species (random folds) | Unseen species (grouped folds) |
+|---|---|---|
+| KNN (k=5) | 99.90% | 51.8% ± 6.0% |
+| Decision Tree (default) | 99.83% | 50.0% ± 5.9% |
+| Decision Tree (pruned, max_depth=5) | 66.99% | 49.3% ± 7.0% |
+| *Always guess "poisonous"* | *55.5%* | *55.5%* |
 
-I traced this back to the dataset's row ordering rather than a real generalisation
-failure, switched to the officially shuffled release of the same data
-(`secondary_data_shuffled.csv`), and used an explicit `StratifiedKFold(shuffle=True)`.
-That resolved the discrepancy — cross-validation accuracy now closely matches the
-single-split result (see Key Findings below), confirming the original ~99.9% accuracy
-was genuine and not an artefact of a lucky split.
+![Accuracy on known vs unseen species](chart_species_validation.png)
+
+Random folds put near-identical mushrooms of the same species in both train and test, so
+the models only have to recognise species they have already seen. With whole species held
+out, they do no better than always guessing the majority class.
+
+**I got this wrong at first.** An early version ran unshuffled cross-validation on
+species-ordered data and scored about 52%. I treated that as a row-ordering bug and
+shuffled the data, which brought the score back to 99.9%. The low score was the more honest
+answer to the question that matters: can this classify a mushroom it has never seen?
+
+**Do not use this model to decide whether a mushroom is safe to eat.**
 
 ---
 
 ## ▶️ How to Run
 
-1. Download the [Secondary Mushroom Dataset](https://archive.ics.uci.edu/dataset/848/secondary+mushroom+dataset) and save `secondary_data_shuffled.csv` (the shuffled release; see the debugging note above) in this folder.
+1. Download the [Secondary Mushroom Dataset](https://archive.ics.uci.edu/dataset/848/secondary+mushroom+dataset) and save `secondary_data_generated.csv` (the species-ordered file, needed to recover each row's species) in this folder. The [authors' repository](https://github.com/ghattab/secondarydata) also has it.
 2. Install the dependencies:
    ```bash
    pip install pandas numpy matplotlib seaborn scikit-learn
@@ -73,27 +75,17 @@ was genuine and not an artefact of a lucky split.
 ## 🛠️ Technologies Used
 
 Python 3 · Pandas, NumPy · Scikit-learn (KNN, Decision Tree, StandardScaler,
-LabelEncoder, StratifiedKFold) · Matplotlib, Seaborn
+LabelEncoder, Pipeline, StratifiedKFold, StratifiedGroupKFold) · Matplotlib, Seaborn
 
 ---
 
-## 📊 Key Findings
+## 📊 Other results
 
-| Model | Test Accuracy | 5-Fold CV Accuracy |
-|---|---|---|
-| KNN (k=5) | 99.93% | 99.89% ± 0.03% |
-| Decision Tree (default) | 99.85% | — |
-| Decision Tree (pruned, max_depth=5) | 67.13% | 66.99% ± 0.31% |
-
-- KNN and the unpruned Decision Tree both perform very well on this dataset — its 20
-  features (particularly stem and cap measurements) separate the two classes cleanly.
-- Once cross-validation was run correctly (shuffled data, shuffled folds), CV results
-  closely track the single-split results for both models — the earlier apparent
-  instability was a data-ordering bug, not a real modelling issue.
-- The pruned (max_depth=5) Decision Tree trades a substantial amount of accuracy for
-  interpretability compared to the unpruned tree and KNN — depth-5 is too shallow to
-  capture this dataset's structure, which is a useful illustration of the
-  accuracy/interpretability trade-off in tree pruning.
+- On a single random 80/20 split, KNN reaches 99.87% and the default tree 99.91%. As above,
+  these only describe species the models were trained on.
+- Pruning the tree to depth 5 cuts that to 67.07%: too shallow to memorise 173 species.
+- The scores come from simulated data based on one field guide, so real mushrooms would be
+  harder still.
 
 ---
 
